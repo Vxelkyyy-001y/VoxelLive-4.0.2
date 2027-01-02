@@ -68,6 +68,7 @@ class StatefulFakeServer(SimpleFakeServer):
         self.already_connected = False
         self.started_sockets = []
         self.rejected_connections = 0
+        self.raise_on_next_close = False
 
         async def minecraft_handler(websocket, *args):
             if self.already_connected:
@@ -80,6 +81,9 @@ class StatefulFakeServer(SimpleFakeServer):
             self.started_sockets.append(websocket)
             try:
                 await websocket.wait_closed()
+                if self.raise_on_next_close:
+                    self.raise_on_next_close = False
+                    raise RuntimeError("simulated legacy close error")
                 return "connected"
             finally:
                 self.mc_socket = None
@@ -129,6 +133,43 @@ class MinecraftWebSocketReconnectTests(unittest.TestCase):
         self.assertIsNone(stale_socket.close_code)
         self.assertFalse(stale_socket.transport.aborted)
         self.assertIs(server.mc_socket, new_socket)
+
+    def test_previous_handler_exception_does_not_reject_new_connection(self):
+        async def scenario():
+            server = StatefulFakeServer()
+            server.raise_on_next_close = True
+            ws_fix.apply(server)
+            first_socket = FakeSocket()
+            second_socket = FakeSocket()
+
+            first_task = asyncio.create_task(server.minecraft_handler(first_socket))
+            for _ in range(30):
+                if server.already_connected:
+                    break
+                await asyncio.sleep(0)
+
+            second_task = asyncio.create_task(server.minecraft_handler(second_socket))
+            with self.assertRaisesRegex(RuntimeError, "simulated legacy close error"):
+                await asyncio.wait_for(first_task, timeout=2)
+
+            for _ in range(30):
+                if len(server.started_sockets) == 2:
+                    break
+                await asyncio.sleep(0)
+
+            self.assertEqual(len(server.started_sockets), 2)
+            self.assertEqual(server.rejected_connections, 0)
+            self.assertTrue(server.already_connected)
+            self.assertEqual(
+                server.voxellive_ws_diagnostics["last_previous_handler_error"],
+                "RuntimeError",
+            )
+
+            await second_socket.close()
+            await asyncio.wait_for(second_task, timeout=2)
+            self.assertFalse(server.already_connected)
+
+        asyncio.run(scenario())
 
     def test_ping_timeout_is_preserved(self):
         server = SimpleFakeServer("0.0.0.0")
