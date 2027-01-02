@@ -42,37 +42,6 @@ jobs:
             "platforms;android-34" \
             "build-tools;34.0.0"
 
-      - name: Inspect latest dashboard payload for migration
-        run: |
-          python - <<'PY'
-          import base64, io, re, zipfile
-          from pathlib import Path
-          encoded = Path("inspection/latest_app_imy.b64").read_text(encoding="ascii")
-          payload = base64.b64decode(encoded)
-          with zipfile.ZipFile(io.BytesIO(payload)) as archive:
-              print("PAYLOAD FILES:")
-              for name in archive.namelist():
-                  if name.startswith("web/"):
-                      info = archive.getinfo(name)
-                      print(f"{name} ({info.file_size} bytes)")
-              for name in ("web/index.html", "web/app.js", "web/style.css"):
-                  try:
-                      text = archive.read(name).decode("utf-8", errors="replace")
-                  except KeyError:
-                      continue
-                  print(f"\\n--- {name}: {len(text)} chars ---")
-                  matches = []
-                  for match in re.finditer(r"Home|Gift|Dashboard|Gift Catalog|Gift Rules|Overlay|nav|tab", text, re.I):
-                      start, end = max(0, match.start()-110), min(len(text), match.end()+160)
-                      sample = re.sub(r"\\s+", " ", text[start:end])
-                      if sample not in matches:
-                          matches.append(sample)
-                      if len(matches) >= 35:
-                          break
-                  for sample in matches:
-                      print(sample)
-          PY
-
       - name: Verify repository structure
         run: |
           test -f settings.gradle.kts
