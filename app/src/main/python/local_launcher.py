@@ -419,7 +419,7 @@ class _AndroidStatusBridge:
             "last_received_close_code", "instrumentation_error", "instrumentation_installed",
             "handshake_count", "active", "last_close_code", "last_error",
             "reconnect_attempts", "reconnect_successes", "reconnect_timeouts",
-            "last_reconnect_status",
+            "last_reconnect_status", "last_previous_handler_error",
         )
         if diagnostics_lock is not None:
             with diagnostics_lock:
