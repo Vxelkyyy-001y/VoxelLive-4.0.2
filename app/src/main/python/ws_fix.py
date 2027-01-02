@@ -1,9 +1,13 @@
 """Perbaikan koneksi Minecraft dan diagnostik WebSocket yang aman."""
 
+import asyncio
 import inspect
 import threading
 
 _MAX_CAPTURE_BYTES = 16384
+_RECONNECT_CLOSE_TIMEOUT = 3.0
+_RECONNECT_HANDLER_TIMEOUT = 5.0
+_RECONNECT_ABORT_TIMEOUT = 2.0
 
 
 def _record(diagnostics, lock, **values):
@@ -394,18 +398,160 @@ def apply(server):
         "last_close_code": -1,
         "last_close_reason": "",
         "last_error": "",
+        "reconnect_attempts": 0,
+        "reconnect_successes": 0,
+        "reconnect_timeouts": 0,
+        "last_reconnect_status": "idle",
     }
     diagnostics_lock = threading.RLock()
     server.voxellive_ws_diagnostics = diagnostics
     server.voxellive_ws_diagnostics_lock = diagnostics_lock
 
+    async def _close_websocket(websocket, code=1000, reason="Replaced by a new Minecraft connection"):
+        if websocket is None:
+            return False
+        close = getattr(websocket, "close", None)
+        if callable(close):
+            try:
+                try:
+                    result = close(code=code, reason=reason)
+                except TypeError:
+                    result = close()
+                if inspect.isawaitable(result):
+                    await asyncio.wait_for(result, timeout=_RECONNECT_CLOSE_TIMEOUT)
+                return True
+            except Exception:
+                pass
+        transport = getattr(websocket, "transport", None)
+        abort = getattr(transport, "abort", None)
+        if callable(abort):
+            try:
+                abort()
+                return True
+            except Exception:
+                pass
+        return False
+
+    def _backend_connection_active():
+        try:
+            state = getattr(server, "state", {}) or {}
+            state_active = bool(state.get("minecraft_connected", False))
+        except Exception:
+            state_active = False
+        try:
+            already_connected = getattr(server, "already_connected", False)
+            if callable(already_connected):
+                already_connected = False
+        except Exception:
+            already_connected = False
+        return state_active or bool(already_connected)
+
+    async def _wait_backend_idle(timeout):
+        deadline = asyncio.get_running_loop().time() + timeout
+        while asyncio.get_running_loop().time() < deadline:
+            if not _backend_connection_active():
+                return True
+            await asyncio.sleep(0.05)
+        return not _backend_connection_active()
+
     async def handler(websocket, *args):
+        current_task = asyncio.current_task()
+        transition_lock = getattr(server, "_voxellive_ws_transition_lock", None)
+        if transition_lock is None:
+            transition_lock = asyncio.Lock()
+            server._voxellive_ws_transition_lock = transition_lock
+
+        async with transition_lock:
+            previous_task = getattr(server, "_voxellive_active_handler_task", None)
+            previous_socket = (
+                getattr(server, "_voxellive_active_handler_socket", None)
+                or getattr(server, "mc_socket", None)
+            )
+            has_previous_handler = (
+                previous_task is not None
+                and previous_task is not current_task
+                and not previous_task.done()
+            )
+            should_replace = bool(getattr(server, "ACTIVE_USER_ID", None))
+
+            if should_replace and (has_previous_handler or previous_socket is not None):
+                with diagnostics_lock:
+                    diagnostics["reconnect_attempts"] += 1
+                    diagnostics["last_reconnect_status"] = "closing_previous"
+
+                await _close_websocket(previous_socket)
+
+                if has_previous_handler:
+                    # The legacy backend rejects a second world while its old handler
+                    # is still cleaning up. Wait for that handler's finally block before
+                    # letting the new socket enter the original backend handler.
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(previous_task),
+                            timeout=_RECONNECT_HANDLER_TIMEOUT,
+                        )
+                    except asyncio.TimeoutError:
+                        transport = getattr(previous_socket, "transport", None)
+                        abort = getattr(transport, "abort", None)
+                        if callable(abort):
+                            try:
+                                abort()
+                            except Exception:
+                                pass
+                        try:
+                            await asyncio.wait_for(
+                                asyncio.shield(previous_task),
+                                timeout=_RECONNECT_ABORT_TIMEOUT,
+                            )
+                        except asyncio.TimeoutError:
+                            with diagnostics_lock:
+                                diagnostics["reconnect_timeouts"] += 1
+                                diagnostics["last_reconnect_status"] = "previous_handler_stuck"
+                                diagnostics["last_error"] = "Previous Minecraft handler did not finish after socket close."
+                            await _close_websocket(
+                                websocket,
+                                code=1013,
+                                reason="Previous Minecraft connection is still closing; retry /connect.",
+                            )
+                            return None
+                elif previous_socket is not None:
+                    # Fallback for a socket created before this wrapper started tracking
+                    # handler tasks. Never force-clear backend flags; let its own cleanup run.
+                    if not await _wait_backend_idle(_RECONNECT_HANDLER_TIMEOUT):
+                        transport = getattr(previous_socket, "transport", None)
+                        abort = getattr(transport, "abort", None)
+                        if callable(abort):
+                            try:
+                                abort()
+                            except Exception:
+                                pass
+                        if not await _wait_backend_idle(_RECONNECT_ABORT_TIMEOUT):
+                            with diagnostics_lock:
+                                diagnostics["reconnect_timeouts"] += 1
+                                diagnostics["last_reconnect_status"] = "backend_still_active"
+                                diagnostics["last_error"] = "Backend still reports an active Minecraft connection."
+                            await _close_websocket(
+                                websocket,
+                                code=1013,
+                                reason="Previous Minecraft connection is still active; retry /connect.",
+                            )
+                            return None
+
+                with diagnostics_lock:
+                    diagnostics["reconnect_successes"] += 1
+                    diagnostics["last_reconnect_status"] = "previous_connection_released"
+
+            # Track the new handler before calling the legacy backend. This also
+            # serializes two clients arriving almost simultaneously.
+            server._voxellive_active_handler_task = current_task
+            server._voxellive_active_handler_socket = websocket
+
         with diagnostics_lock:
             diagnostics["handshake_count"] += 1
             diagnostics["active"] = True
             diagnostics["last_error"] = ""
         print(
-            "VoxelLive WS: WebSocket handshake accepted "
+            "VoxelLive WS: WebSocket handler entered "
             "(count=%s, peer=%r)"
             % (
                 diagnostics["handshake_count"],
@@ -413,19 +559,6 @@ def apply(server):
             ),
             flush=True,
         )
-
-        # A new authenticated Minecraft client replaces the previous socket.
-        if server.ACTIVE_USER_ID:
-            with server.state_lock:
-                old = server.mc_socket
-                if old is not websocket:
-                    server.mc_socket = None
-
-            if old is not None and old is not websocket:
-                transport = getattr(old, "transport", None)
-                abort = getattr(transport, "abort", None)
-                if callable(abort):
-                    abort()
 
         try:
             return await original_handler(websocket, *args)
@@ -447,6 +580,10 @@ def apply(server):
                     int(close_code) if close_code is not None else -1
                 )
                 diagnostics["last_close_reason"] = str(close_reason)[:120]
+            # An older handler must not erase the references of a newer client.
+            if getattr(server, "_voxellive_active_handler_task", None) is current_task:
+                server._voxellive_active_handler_task = None
+                server._voxellive_active_handler_socket = None
             print(
                 "VoxelLive WS: connection closed (code=%r, reason=%r)"
                 % (close_code, str(close_reason)[:120]),
