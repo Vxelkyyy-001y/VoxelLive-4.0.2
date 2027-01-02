@@ -396,11 +396,57 @@ class _AndroidStatusBridge:
         except Exception:
             minecraft_connected = False
         finity_connected = bool(event_system.EVENT_SYSTEM.backend is not None and event_system.EVENT_SYSTEM._patched)
+
+        diagnostics = getattr(backend, "voxellive_ws_diagnostics", {}) or {}
+        diagnostics_lock = getattr(backend, "voxellive_ws_diagnostics_lock", None)
+        diagnostic_keys = (
+            "tcp_accept_count", "empty_connection_count", "no_data_connection_count",
+            "pre_http_data_connection_count", "data_received_chunks", "data_received_bytes",
+            "last_connection_data_bytes", "raw_capture_bytes", "raw_capture_truncated",
+            "http_header_complete", "wire_request_method", "wire_request_path",
+            "wire_request_http_version", "wire_request_header_names",
+            "wire_request_header_bytes", "wire_request_extra_bytes",
+            "wire_request_upgrade", "wire_request_connection", "wire_request_version",
+            "wire_request_content_length", "wire_request_transfer_encoding",
+            "wire_ws_frame_present", "wire_ws_frame_fin", "wire_ws_frame_opcode",
+            "wire_ws_frame_masked", "wire_ws_frame_payload_length",
+            "wire_ws_frame_complete", "wire_ws_close_code", "wire_ws_close_code_valid",
+            "request_count", "process_request_count", "rejected_count", "last_tcp_peer",
+            "last_request_path", "last_request_upgrade", "last_request_connection",
+            "last_request_version", "last_response_status", "last_response_reason",
+            "last_transport_error", "last_parser_error", "last_handshake_error",
+            "last_protocol_error", "last_protocol_error_stage", "last_protocol_state",
+            "last_received_close_code", "instrumentation_error", "instrumentation_installed",
+            "handshake_count", "active", "last_close_code", "last_error",
+            "reconnect_attempts", "reconnect_successes", "reconnect_timeouts",
+            "last_reconnect_status",
+        )
+        if diagnostics_lock is not None:
+            with diagnostics_lock:
+                ws_diagnostics = {
+                    key: diagnostics.get(key) for key in diagnostic_keys
+                    if key in diagnostics
+                }
+        else:
+            ws_diagnostics = {
+                key: diagnostics.get(key) for key in diagnostic_keys
+                if key in diagnostics
+            }
+
         return {
             "ok": True,
             "tiktok_connected": tiktok_status == "connected",
             "minecraft_connected": minecraft_connected,
             "finity_connected": finity_connected,
+            "minecraft_ws": {
+                # This confirms TCP acceptability only; a successful WS handshake
+                # is reflected separately by handshake_count / response status.
+                "tcp_listener_ready": bool(_MC_WS_LISTENER_READY),
+                "bind_host": str(getattr(backend, "MC_HOST", "")),
+                "port": int(MINECRAFT_PORT),
+                "diagnostics_installed": bool(diagnostics),
+                **ws_diagnostics,
+            },
         }
 
     def start(self, backend):
@@ -413,10 +459,17 @@ class _AndroidStatusBridge:
 
             class StatusHandler(BaseHTTPRequestHandler):
                 def do_GET(self):
-                    if self.path.split("?", 1)[0] != "/status":
+                    route = self.path.split("?", 1)[0]
+                    if route not in ("/status", "/diagnostics"):
                         self.send_error(404)
                         return
-                    body = json.dumps(bridge._snapshot(), separators=(",", ":")).encode("utf-8")
+                    snapshot = bridge._snapshot()
+                    if route == "/diagnostics":
+                        snapshot = {
+                            "ok": True,
+                            "minecraft_ws": snapshot.get("minecraft_ws", {}),
+                        }
+                    body = json.dumps(snapshot, separators=(",", ":")).encode("utf-8")
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
