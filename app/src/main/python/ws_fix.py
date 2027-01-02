@@ -402,6 +402,7 @@ def apply(server):
         "reconnect_successes": 0,
         "reconnect_timeouts": 0,
         "last_reconnect_status": "idle",
+        "last_previous_handler_error": "",
     }
     diagnostics_lock = threading.RLock()
     server.voxellive_ws_diagnostics = diagnostics
@@ -514,6 +515,17 @@ def apply(server):
                                 reason="Previous Minecraft connection is still closing; retry /connect.",
                             )
                             return None
+                    except asyncio.CancelledError:
+                        if not previous_task.done():
+                            raise
+                        with diagnostics_lock:
+                            diagnostics["last_reconnect_status"] = "previous_handler_cancelled"
+                    except Exception as previous_error:
+                        # A closed legacy handler may finish with ConnectionClosedError.
+                        # Its finally block has already released backend state; don't
+                        # let that old connection's exception reject the new client.
+                        with diagnostics_lock:
+                            diagnostics["last_previous_handler_error"] = type(previous_error).__name__[:80]
                 elif previous_socket is not None:
                     # Fallback for a socket created before this wrapper started tracking
                     # handler tasks. Never force-clear backend flags; let its own cleanup run.
