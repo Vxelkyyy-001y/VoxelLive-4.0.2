@@ -32,6 +32,17 @@ VoxelLive berjalan di laptop Windows dan menjalankan WebSocket Server pada alama
 
 IP tersebut hanya contoh; gunakan alamat yang ditampilkan aplikasi. Windows Firewall harus mengizinkan VoxelLive pada jaringan Private. Jangan membuka atau meneruskan port `6464` ke internet publik.
 
+
+### Diagnostik WebSocket
+
+Saat VoxelLive aktif, buka alamat lokal berikut dari browser di perangkat yang menjalankan VoxelLive:
+
+```text
+http://127.0.0.1:8767/diagnostics
+```
+
+Endpoint ini hanya tersedia di perangkat lokal. Periksa `tcp_listener_ready` untuk status listener TCP, `last_response_status` untuk hasil respons handshake, `handshake_count` untuk jumlah handler WebSocket yang masuk, serta `last_error` dan `last_reconnect_status` saat terjadi kegagalan. Listener TCP yang siap belum otomatis berarti handshake WebSocket berhasil.
+
 ## Event Rules 4.0.1
 
 Follow, Like, dan Share memiliki satu tombol **Save Event Settings** bersama. Pengaturan ketiganya disimpan dari satu tindakan; tombol Test Follow serta tombol Clear Follow/Share History tetap terpisah karena merupakan tindakan uji/hapus riwayat.
