@@ -2,12 +2,9 @@
 
 ## Pengaturan di VoxelLive
 
-Jalankan VoxelLive, lalu buka halaman lokal berikut:
+Pengaturan per-gift berada langsung di Dashboard → Gift Rules → Add gift / Edit. Di dalam modal yang sama dengan Gift Catalog, bagian **Gift Icon Settings** menyediakan toggle, upload gambar, Custom Text, URL icon opsional, Show Gift Information, pilihan sender, animasi, dan durasi. Pengaturan otomatis tersimpan per gift dan per akun VoxelLive.
 
-- Android: `http://127.0.0.1:8766/gift-overlay-settings` pada browser/WebView di perangkat yang sama.
-- Windows: `http://127.0.0.1:8766/gift-overlay-settings` pada browser di laptop yang menjalankan VoxelLive.
-
-Atur alamat HTTPS Cloudflare Worker, kemudian tambahkan aturan Gift dengan Gift ID/nama, icon HTTPS, Custom Text, pilihan nama pengirim, dan opsi **Show Gift Information**.
+Alamat HTTPS Cloudflare Worker dan Public Overlay URL tetap dikelola dari halaman lokal `http://127.0.0.1:8766/gift-overlay-settings` pada perangkat yang menjalankan VoxelLive.
 
 ## Font overlay
 
@@ -30,4 +27,4 @@ Worker menggunakan Durable Object bernama `OverlayRoom`; konfigurasi binding dan
 
 Public Overlay URL memang dapat dibuka tanpa login untuk ditampilkan di OBS. URL tersebut hanya membaca tampilan Gift. Pengiriman event memerlukan write token privat yang disimpan dalam data lokal VoxelLive. Jangan membagikan write token.
 
-Pengaturan ini disediakan sebagai halaman route terpisah (`/gift-overlay-settings`) di source ini. Kontrolnya belum dipasang langsung ke modal **Add Gift** pada dashboard legacy yang berada di dalam `app.imy`.
+Kontrol per-gift terintegrasi dengan modal **Add a gift rule** pada dashboard yang dibundel di `app.imy`. Halaman `/gift-overlay-settings` hanya mengatur koneksi Worker dan URL publik.

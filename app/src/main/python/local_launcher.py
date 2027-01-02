@@ -17,6 +17,7 @@ from functools import wraps
 from pathlib import Path
 
 import event_system
+import ws_fix
 import gift_overlay
 import socket
 
@@ -25,9 +26,96 @@ DASHBOARD_PORT = 8766
 MINECRAFT_PORT = 6464
 STATUS_BRIDGE_PORT = 8767
 FOLLOW_COMMAND_SEPARATOR = "__VOXELLIVE_FOLLOW_BREAK_311__"
+_CONNECT_COMMAND_PATTERN = re.compile(
+    r"(?i)(/connect\s+)(?:wss?://)?(?:localhost|127\.0\.0\.1|(?:\d{1,3}\.){3}\d{1,3})(?::\d{1,5})?"
+)
+_WEB_TEXT_SUFFIXES = {".html", ".js", ".css"}
+_MC_WS_LISTENER_READY = False
+
+
+def _select_available_minecraft_port(bind_host=None, preferred_port=6464, max_attempts=512):
+    """Choose a currently unused IPv4 TCP port on the intended bind address."""
+    address = str(bind_host or _resolve_minecraft_bind_host())
+    first = max(1024, int(preferred_port))
+    for port in range(first, min(65536, first + max_attempts)):
+        probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            probe.bind((address, port))
+            return port
+        except OSError:
+            pass
+        finally:
+            probe.close()
+
+    probe = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        probe.bind(("0.0.0.0", 0))
+        return int(probe.getsockname()[1])
+    finally:
+        probe.close()
+
+
+def _patch_minecraft_connect_commands(runtime_path, connect_host, connect_port):
+    """Update only displayed /connect instructions, not app WebSocket URLs."""
+    web_root = Path(runtime_path) / "web"
+    if not web_root.is_dir():
+        return 0
+
+    replacements = 0
+    for asset in web_root.rglob("*"):
+        if not asset.is_file() or asset.suffix.lower() not in _WEB_TEXT_SUFFIXES:
+            continue
+        try:
+            original = asset.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue
+        updated, count = _CONNECT_COMMAND_PATTERN.subn(
+            lambda match: f"{match.group(1)}{connect_host}:{int(connect_port)}",
+            original,
+        )
+        if count:
+            try:
+                asset.write_text(updated, encoding="utf-8")
+                replacements += count
+            except OSError:
+                continue
+    return replacements
+
+
+def _wait_for_minecraft_ws_listener(port, timeout_seconds=8.0):
+    """Confirm the local TCP listener is accepting connections before use."""
+    deadline = time.monotonic() + timeout_seconds
+    while time.monotonic() < deadline:
+        probe = None
+        try:
+            probe = socket.create_connection(("127.0.0.1", int(port)), timeout=0.5)
+            return True
+        except OSError:
+            time.sleep(0.2)
+        finally:
+            if probe is not None:
+                probe.close()
+    return False
+
+
 _CURRENT_GIFT_AMOUNT = contextvars.ContextVar("voxellive_current_gift_amount", default="1")
+# A /delay directive is held in the current event task and consumed by the next
+# Minecraft command. ContextVar keeps concurrent gift events isolated.
+_CURRENT_COMMAND_DELAY_MS = contextvars.ContextVar("voxellive_pending_command_delay_ms", default=0)
+MAX_SINGLE_COMMAND_DELAY_MS = 300_000
+MAX_PENDING_COMMAND_DELAY_MS = 600_000
+_DELAY_COMMAND_RE = re.compile(r"^/delay\s+(\d+)\s*$", re.IGNORECASE)
+_DELAY_PREFIX_RE = re.compile(r"^/delay(?:\s|$)", re.IGNORECASE)
 _AMOUNT_KEYS = ("repeat_count", "repeatCount", "gift_count", "giftCount", "quantity", "amount", "count", "repeat")
 _NESTED_EVENT_KEYS = ("gift", "gift_info", "data", "event", "payload", "common", "msg")
+
+
+def _resolve_minecraft_bind_host(environ=None):
+    """Keep Android WebSocket local-only; Windows may accept LAN clients."""
+    source = os.environ if environ is None else environ
+    default_host = "0.0.0.0" if source.get("VOXELLIVE_DESKTOP") == "1" else "127.0.0.1"
+    configured = str(source.get("VOXELLIVE_MC_HOST", default_host)).strip()
+    return configured or default_host
 
 
 def _positive_amount(value):
@@ -191,6 +279,160 @@ def _split_encoded_commands(value):
     return [part.strip() for part in value.split(FOLLOW_COMMAND_SEPARATOR) if part.strip()]
 
 
+def _find_command_argument(args, kwargs):
+    """Locate the command string passed to a Minecraft sender method."""
+    preferred_names = ("command", "command_text", "command_line", "cmd")
+    for name in preferred_names:
+        value = kwargs.get(name)
+        if isinstance(value, str):
+            return ("kw", name, value)
+    for index, value in enumerate(args):
+        if isinstance(value, str):
+            return ("arg", index, value)
+    for name, value in kwargs.items():
+        if isinstance(value, str):
+            return ("kw", name, value)
+    return None
+
+
+def _delay_directive(value):
+    """Return (is_directive, delay_ms); malformed /delay lines are consumed safely."""
+    command = str(value or "").strip()
+    if not _DELAY_PREFIX_RE.match(command):
+        return False, 0
+    match = _DELAY_COMMAND_RE.fullmatch(command)
+    if not match:
+        print("VoxelLive /delay: format tidak valid. Gunakan /delay 2000.", flush=True)
+        return True, 0
+    try:
+        delay_ms = int(match.group(1))
+    except (TypeError, ValueError, OverflowError):
+        delay_ms = MAX_SINGLE_COMMAND_DELAY_MS + 1
+    if delay_ms > MAX_SINGLE_COMMAND_DELAY_MS:
+        print(
+            "VoxelLive /delay: maksimum satu jeda adalah %s ms." % MAX_SINGLE_COMMAND_DELAY_MS,
+            flush=True,
+        )
+        return True, 0
+    return True, max(0, delay_ms)
+
+
+def _queue_command_delay(delay_ms):
+    if delay_ms <= 0:
+        return
+    total = min(MAX_PENDING_COMMAND_DELAY_MS, _CURRENT_COMMAND_DELAY_MS.get() + delay_ms)
+    _CURRENT_COMMAND_DELAY_MS.set(total)
+    print("VoxelLive /delay: jeda %s ms disiapkan untuk command berikutnya." % delay_ms, flush=True)
+
+
+def _patch_delayed_sender(server, function_name):
+    """Interpret /delay before the next real command without sending it to Minecraft."""
+    original = getattr(server, function_name, None)
+    if not callable(original) or getattr(original, "_voxellive_delay_patched", False):
+        return False
+
+    if inspect.iscoroutinefunction(original):
+        @wraps(original)
+        async def delayed_sender(*args, **kwargs):
+            location = _find_command_argument(args, kwargs)
+            if location is not None:
+                matched, delay_ms = _delay_directive(location[2])
+                if matched:
+                    _queue_command_delay(delay_ms)
+                    return True
+            pending = _CURRENT_COMMAND_DELAY_MS.get()
+            if pending > 0:
+                _CURRENT_COMMAND_DELAY_MS.set(0)
+                print("VoxelLive /delay: menunggu %s ms sebelum command berikutnya." % pending, flush=True)
+                await asyncio.sleep(pending / 1000.0)
+            return await original(*args, **kwargs)
+    else:
+        @wraps(original)
+        def delayed_sender(*args, **kwargs):
+            location = _find_command_argument(args, kwargs)
+            if location is not None:
+                matched, delay_ms = _delay_directive(location[2])
+                if matched:
+                    _queue_command_delay(delay_ms)
+                    return True
+            pending = _CURRENT_COMMAND_DELAY_MS.get()
+            if pending <= 0:
+                return original(*args, **kwargs)
+            _CURRENT_COMMAND_DELAY_MS.set(0)
+            print("VoxelLive /delay: menunggu %s ms sebelum command berikutnya." % pending, flush=True)
+
+            async def run_after_delay():
+                await asyncio.sleep(pending / 1000.0)
+                result = original(*args, **kwargs)
+                if inspect.isawaitable(result):
+                    result = await result
+                return result
+
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                time.sleep(pending / 1000.0)
+                return original(*args, **kwargs)
+            return run_after_delay()
+
+    delayed_sender._voxellive_delay_patched = True
+    delayed_sender._voxellive_delay_original = original
+    setattr(server, function_name, delayed_sender)
+    return True
+
+
+def _patch_delay_scope(server, function_name):
+    """Reset pending delay at the start/end of each command group or gift event."""
+    original = getattr(server, function_name, None)
+    if not callable(original) or getattr(original, "_voxellive_delay_scope_patched", False):
+        return False
+
+    if inspect.iscoroutinefunction(original):
+        @wraps(original)
+        async def scoped_call(*args, **kwargs):
+            token = _CURRENT_COMMAND_DELAY_MS.set(0)
+            try:
+                return await original(*args, **kwargs)
+            finally:
+                _CURRENT_COMMAND_DELAY_MS.reset(token)
+    else:
+        @wraps(original)
+        def scoped_call(*args, **kwargs):
+            token = _CURRENT_COMMAND_DELAY_MS.set(0)
+            try:
+                result = original(*args, **kwargs)
+            except BaseException:
+                _CURRENT_COMMAND_DELAY_MS.reset(token)
+                raise
+            if inspect.isawaitable(result):
+                async def await_scoped_result():
+                    try:
+                        return await result
+                    finally:
+                        _CURRENT_COMMAND_DELAY_MS.reset(token)
+                return await_scoped_result()
+            _CURRENT_COMMAND_DELAY_MS.reset(token)
+            return result
+
+    scoped_call._voxellive_delay_scope_patched = True
+    scoped_call._voxellive_delay_original = original
+    setattr(server, function_name, scoped_call)
+    return True
+
+
+def _patch_delay_commands(server):
+    sender_ok = False
+    for name in ("send_minecraft_command_async", "send_minecraft_command"):
+        sender_ok = _patch_delayed_sender(server, name) or sender_ok
+
+    # Gift rules are dispatched as a command group. If this backend build does
+    # not expose that method, scope the gift event callback instead.
+    scope_ok = _patch_delay_scope(server, "dispatch_live_commands")
+    if not scope_ok:
+        scope_ok = _patch_delay_scope(server, "process_tiktok_gift")
+    return sender_ok, scope_ok
+
+
 def _patch_multiline_sender(server, function_name):
     original = getattr(server, function_name, None)
     if not callable(original) or getattr(original, "_voxellive_multiline_patched", False):
@@ -276,9 +518,14 @@ def _patch_follow_multiline(server):
 def _patch_runtime_features(server):
     amount_ok = _patch_amount_expander(server)
     follow_ok = _patch_follow_multiline(server)
+    delay_sender_ok, delay_scope_ok = _patch_delay_commands(server)
     print(
-        "VoxelLive feature extensions: AmountGift=%s, multiline Follow=%s"
-        % ("ready" if amount_ok else "helper not found", "ready" if follow_ok else "sender not found")
+        "VoxelLive feature extensions: AmountGift=%s, multiline Follow=%s, /delay=%s"
+        % (
+            "ready" if amount_ok else "helper not found",
+            "ready" if follow_ok else "sender not found",
+            "ready" if delay_sender_ok and delay_scope_ok else "partial (check backend command dispatcher)",
+        )
     )
 
 
@@ -308,11 +555,72 @@ class _AndroidStatusBridge:
         except Exception:
             minecraft_connected = False
         finity_connected = bool(event_system.EVENT_SYSTEM.backend is not None and event_system.EVENT_SYSTEM._patched)
+        diagnostics = getattr(backend, "voxellive_ws_diagnostics", {}) or {}
+        diagnostics_lock = getattr(backend, "voxellive_ws_diagnostics_lock", None)
+        diagnostic_keys = (
+            "tcp_accept_count", "empty_connection_count", "no_data_connection_count",
+            "pre_http_data_connection_count", "data_received_chunks", "data_received_bytes",
+            "last_connection_data_bytes", "raw_capture_bytes", "raw_capture_truncated",
+            "http_header_complete", "wire_request_method", "wire_request_path",
+            "wire_request_http_version", "wire_request_header_names",
+            "wire_request_header_bytes", "wire_request_extra_bytes",
+            "wire_request_upgrade", "wire_request_connection", "wire_request_version",
+            "wire_request_content_length", "wire_request_transfer_encoding",
+            "wire_ws_frame_present", "wire_ws_frame_fin", "wire_ws_frame_opcode",
+            "wire_ws_frame_masked", "wire_ws_frame_payload_length",
+            "wire_ws_frame_complete", "wire_ws_close_code", "wire_ws_close_code_valid",
+            "request_count", "process_request_count", "rejected_count", "last_tcp_peer",
+            "last_request_path", "last_request_upgrade", "last_request_connection",
+            "last_request_version", "last_response_status", "last_response_reason",
+            "last_transport_error", "last_parser_error", "last_handshake_error",
+            "last_protocol_error", "last_protocol_error_stage", "last_protocol_state",
+            "last_received_close_code", "pre_handshake_error", "instrumentation_error",
+            "instrumentation_installed", "handshake_count", "active", "last_close_code",
+            "last_close_reason", "last_error",
+        )
+        defaults = {
+            key: (
+                False if key in {
+                    "raw_capture_truncated", "http_header_complete",
+                    "wire_ws_frame_present", "wire_ws_frame_fin",
+                    "wire_ws_frame_masked", "wire_ws_frame_complete",
+                    "wire_ws_close_code_valid", "instrumentation_installed", "active",
+                }
+                else -1 if key in {
+                    "wire_ws_frame_opcode", "wire_ws_frame_payload_length",
+                    "wire_ws_close_code", "last_response_status",
+                    "last_received_close_code", "last_close_code",
+                }
+                else "" if key in {
+                    "wire_request_method", "wire_request_path", "wire_request_http_version",
+                    "wire_request_header_names", "wire_request_upgrade",
+                    "wire_request_connection", "wire_request_version",
+                    "wire_request_content_length", "wire_request_transfer_encoding",
+                    "last_tcp_peer", "last_request_path", "last_request_upgrade",
+                    "last_request_connection", "last_request_version",
+                    "last_response_reason", "last_transport_error", "last_parser_error",
+                    "last_handshake_error", "last_protocol_error",
+                    "last_protocol_error_stage", "last_protocol_state",
+                    "pre_handshake_error", "instrumentation_error",
+                    "last_close_reason", "last_error",
+                }
+                else 0
+            )
+            for key in diagnostic_keys
+        }
+        if diagnostics_lock is not None:
+            with diagnostics_lock:
+                values = {key: diagnostics.get(key, defaults[key]) for key in diagnostic_keys}
+        else:
+            values = defaults
         return {
             "ok": True,
             "tiktok_connected": tiktok_status == "connected",
             "minecraft_connected": minecraft_connected,
             "finity_connected": finity_connected,
+            "minecraft_ws_listening": bool(_MC_WS_LISTENER_READY),
+            "minecraft_ws_port": int(MINECRAFT_PORT),
+            **{"minecraft_ws_" + key: value for key, value in values.items()},
         }
 
     def start(self, backend):
@@ -1168,6 +1476,10 @@ def start(runtime_dir: str, dependencies_dir: str, data_dir: str) -> str:
 
     Path(data_path).mkdir(parents=True, exist_ok=True)
     os.environ["VOXELLIVE_DATA_DIR"] = data_path
+    global MINECRAFT_PORT, _MC_WS_LISTENER_READY
+    minecraft_host = _resolve_minecraft_bind_host()
+    MINECRAFT_PORT = _select_available_minecraft_port(minecraft_host)
+    _MC_WS_LISTENER_READY = False
 
     for search_path in (dependency_path, runtime_path):
         if search_path in sys.path:
@@ -1177,12 +1489,16 @@ def start(runtime_dir: str, dependencies_dir: str, data_dir: str) -> str:
     import server  # noqa: PLC0415 - import only after sys.path and data directory are set.
 
     server.HTTP_HOST = LOCAL_HOST
-    minecraft_host = os.environ.get("VOXELLIVE_MC_HOST", LOCAL_HOST).strip() or LOCAL_HOST
     server.MC_HOST = minecraft_host
     server.HTTP_PORT = DASHBOARD_PORT
     server.MC_PORT = MINECRAFT_PORT
 
     def _get_minecraft_connect_host():
+        # Android runs Minecraft and VoxelLive on the same phone. Use loopback
+        # so users can connect without depending on their Wi-Fi/LAN address.
+        # Windows desktop remains a LAN host for a separate Minecraft device.
+        if os.environ.get("VOXELLIVE_DESKTOP") != "1":
+            return "127.0.0.1"
         if minecraft_host not in ("0.0.0.0", "", "localhost"):
             return minecraft_host
         if minecraft_host == LOCAL_HOST:
@@ -1208,9 +1524,21 @@ def start(runtime_dir: str, dependencies_dir: str, data_dir: str) -> str:
         return "127.0.0.1"
 
     server.get_lan_ip = _get_minecraft_connect_host
+    connect_host = server.get_lan_ip()
+    patched_connect_commands = _patch_minecraft_connect_commands(
+        runtime_path, connect_host, MINECRAFT_PORT
+    )
+    print(
+        f"VoxelLive WebSocket command: /connect {connect_host}:{MINECRAFT_PORT} "
+        f"(bind {minecraft_host}:{MINECRAFT_PORT})",
+        flush=True,
+    )
+    if patched_connect_commands:
+        print(f"VoxelLive: memperbarui {patched_connect_commands} instruksi /connect", flush=True)
 
     # Runtime patches only extend command placeholders and Follow command handling.
     # Original TikTok, presets, dashboard, and Minecraft WebSocket backend remain intact.
+    ws_fix.apply(server)
     _patch_runtime_features(server)
     _patch_auto_connect(server)
     _patch_real_chat(server)
@@ -1240,6 +1568,14 @@ def start(runtime_dir: str, dependencies_dir: str, data_dir: str) -> str:
             + str(signature)
         )
 
+    _MC_WS_LISTENER_READY = _wait_for_minecraft_ws_listener(MINECRAFT_PORT)
+    listener_state = "LISTENING" if _MC_WS_LISTENER_READY else "NOT LISTENING"
+    print(
+        f"VoxelLive Minecraft WebSocket {listener_state} at "
+        f"{minecraft_host}:{MINECRAFT_PORT}",
+        flush=True,
+    )
+
     _AUTO_CONNECT.restore_after_server_start()
     try:
         _ANDROID_STATUS_BRIDGE.start(server)
@@ -1250,4 +1586,5 @@ def start(runtime_dir: str, dependencies_dir: str, data_dir: str) -> str:
 
     return f"VoxelLive ready: HTTP {LOCAL_HOST}:{DASHBOARD_PORT}, " \
            f"Minecraft WebSocket {minecraft_host}:{MINECRAFT_PORT}, " \
-           f"connect host {server.get_lan_ip()}"
+           f"connect command /connect {connect_host}:{MINECRAFT_PORT}, " \
+           f"listener {'ready' if _MC_WS_LISTENER_READY else 'not detected'}"

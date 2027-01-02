@@ -20,15 +20,19 @@ from functools import wraps
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
+
+DEFAULT_WORKER_URL = "https://voxellive-public-overlay.zyuwafiqillah.workers.dev"
 
 DEFAULT_CONFIG = {
     "enabled": False,
-    "worker_url": "",
+    "worker_url": DEFAULT_WORKER_URL,
     "public_id": "",
     "write_token": "",
     "public_url": "",
     "rules": {},
+    "preset_rules": {},
+    "active_preset_id": "",
 }
 
 
@@ -62,6 +66,16 @@ def _normalise_worker_url(value: str) -> str:
     return url
 
 
+def _safe_icon_data(value: Any) -> str:
+    """Accept only small, self-contained raster image data URLs for uploaded icons."""
+    data = str(value or "").strip()
+    if len(data) > 100_000:
+        return ""
+    if not re.fullmatch(r"data:image/(?:png|jpeg|webp);base64,[A-Za-z0-9+/]+={0,2}", data):
+        return ""
+    return data
+
+
 def _normalise_rule(raw: Any) -> dict:
     value = raw if isinstance(raw, dict) else {}
     sender_field = str(value.get("sender_field", "handle")).lower()
@@ -70,6 +84,13 @@ def _normalise_rule(raw: Any) -> dict:
     icon_url = _clean(value.get("icon_url", ""), 600)
     if icon_url and not icon_url.startswith("https://"):
         icon_url = ""
+    animation = str(value.get("animation", "glow_rotate_pulse")).lower()
+    if animation not in ("glow_rotate_pulse", "glow", "pulse", "rotate", "none"):
+        animation = "glow_rotate_pulse"
+    try:
+        duration_ms = max(1500, min(12000, int(value.get("duration_ms", 4500))))
+    except (TypeError, ValueError, OverflowError):
+        duration_ms = 4500
     return {
         "gift_id": _clean(value.get("gift_id", ""), 40),
         "gift_name": _clean(value.get("gift_name", ""), 80),
@@ -78,6 +99,9 @@ def _normalise_rule(raw: Any) -> dict:
         "show_gift_information": bool(value.get("show_gift_information", True)),
         "sender_field": sender_field,
         "icon_url": icon_url,
+        "icon_data": _safe_icon_data(value.get("icon_data", "")),
+        "animation": animation,
+        "duration_ms": duration_ms,
     }
 
 
@@ -90,9 +114,21 @@ def normalise_config(raw: Any) -> dict:
             safe_key = _clean(key, 100)
             if safe_key:
                 rules[safe_key] = _normalise_rule(value)
-    worker_url = ""
-    if src.get("worker_url"):
-        worker_url = _normalise_worker_url(src.get("worker_url"))
+    preset_rules = {}
+    source_preset_rules = src.get("preset_rules", {})
+    if isinstance(source_preset_rules, dict):
+        for preset_id, preset_map in list(source_preset_rules.items())[:50]:
+            safe_preset_id = _clean(preset_id, 100)
+            if not safe_preset_id or not isinstance(preset_map, dict):
+                continue
+            clean_map = {}
+            for key, value in list(preset_map.items())[:300]:
+                safe_key = _clean(key, 100)
+                if safe_key:
+                    clean_map[safe_key] = _normalise_rule(value)
+            preset_rules[safe_preset_id] = clean_map
+    active_preset_id = _clean(src.get("active_preset_id", ""), 100)
+    worker_url = _normalise_worker_url(src.get("worker_url") or DEFAULT_WORKER_URL)
     return {
         "enabled": bool(src.get("enabled", False)),
         "worker_url": worker_url,
@@ -100,6 +136,8 @@ def normalise_config(raw: Any) -> dict:
         "write_token": _clean(src.get("write_token", ""), 120),
         "public_url": _clean(src.get("public_url", ""), 700),
         "rules": rules,
+        "preset_rules": preset_rules,
+        "active_preset_id": active_preset_id,
     }
 
 
@@ -123,6 +161,7 @@ class GiftOverlayManager:
         self._handler_classes: set[int] = set()
         self._registered_clients: set[int] = set()
         self._patched_client = False
+        self._active_preset_id = ""
 
     def bind(self, server: Any, data_dir: str | Path):
         self.server = server
@@ -157,16 +196,133 @@ class GiftOverlayManager:
         config = normalise_config(merged)
         if config["enabled"] and not config["worker_url"]:
             raise ValueError("Masukkan Public Overlay Worker URL terlebih dahulu.")
+        self._write_config(config)
+        return self.get_config()
+
+    @staticmethod
+    def _preset_id(value: Any) -> str:
+        preset_id = _clean(value, 100)
+        if preset_id and not re.fullmatch(r"[A-Za-z0-9_-]{1,100}", preset_id):
+            raise ValueError("Preset ID tidak valid.")
+        return preset_id
+
+    def set_active_preset(self, preset_id: Any) -> dict:
+        preset_id = self._preset_id(preset_id)
+        if not preset_id:
+            raise ValueError("Preset ID kosong.")
+        config = self.get_config(include_secret=True)
+        preset_rules = config.setdefault("preset_rules", {})
+        previous_id = self._active_preset_id or config.get("active_preset_id", "")
+        if preset_id not in preset_rules:
+            source = preset_rules.get(previous_id) if previous_id else None
+            if source is None:
+                source = config.get("rules", {})
+            preset_rules[preset_id] = {
+                key: _normalise_rule(value) for key, value in list((source or {}).items())[:300]
+            }
+        config["active_preset_id"] = preset_id
+        self._write_config(config)
+        self._active_preset_id = preset_id
+        return {"ok": True, "preset_id": preset_id, "rules": self.get_rules(preset_id)}
+
+    def get_rules(self, preset_id: Any = None) -> dict:
+        config = self.get_config()
+        target = self._preset_id(preset_id or self._active_preset_id or config.get("active_preset_id", ""))
+        preset_rules = config.get("preset_rules", {})
+        if target and target in preset_rules:
+            return preset_rules[target]
+        return config.get("rules", {})
+
+    def save_rule(self, raw: Any, preset_id: Any = None) -> dict:
+        value = raw if isinstance(raw, dict) else {}
+        gift_id = _clean(value.get("gift_id", ""), 40)
+        gift_name = _clean(value.get("gift_name", ""), 80)
+        if not gift_id and not gift_name:
+            raise ValueError("Pilih gift dari Gift Catalog atau isi nama gift.")
+        target = self._preset_id(preset_id or value.get("preset_id") or self._active_preset_id)
+        key = gift_id or ("name:" + gift_name.casefold())
+        config = self.get_config(include_secret=True)
+        if target:
+            preset_rules = config.setdefault("preset_rules", {})
+            if target not in preset_rules:
+                preset_rules[target] = dict(config.get("rules", {}))
+            rules = preset_rules[target]
+        else:
+            rules = config.setdefault("rules", {})
+        rules[key] = _normalise_rule(value)
+        self._write_config(config)
+        return self.get_rules(target).get(key, {})
+
+    def remove_rule(self, raw: Any, preset_id: Any = None) -> dict:
+        value = raw if isinstance(raw, dict) else {}
+        gift_id = _clean(value.get("gift_id", ""), 40)
+        gift_name = _clean(value.get("gift_name", ""), 80)
+        target = self._preset_id(preset_id or value.get("preset_id") or self._active_preset_id)
+        config = self.get_config(include_secret=True)
+        if target:
+            preset_rules = config.setdefault("preset_rules", {})
+            if target not in preset_rules:
+                preset_rules[target] = dict(config.get("rules", {}))
+            rules = preset_rules[target]
+        else:
+            rules = config.setdefault("rules", {})
+        keys = set()
+        if gift_id:
+            keys.add(gift_id)
+        if gift_name:
+            keys.add("name:" + gift_name.casefold())
+        for key, rule in list(rules.items()):
+            if (gift_id and rule.get("gift_id") == gift_id) or (gift_name and rule.get("gift_name", "").casefold() == gift_name.casefold()):
+                keys.add(key)
+        for key in keys:
+            rules.pop(key, None)
+        self._write_config(config)
+        return self.get_rules(target)
+
+    def replace_preset_rules(self, preset_id: Any, raw_rules: Any) -> dict:
+        target = self._preset_id(preset_id)
+        if not target:
+            raise ValueError("Preset ID tidak valid untuk memasang Gift Icon.")
+        if not isinstance(raw_rules, dict) or len(raw_rules) > 300:
+            raise ValueError("Daftar Gift Icon pada preset tidak valid.")
+        normalized = {}
+        for key, value in raw_rules.items():
+            safe_key = _clean(key, 100)
+            if safe_key:
+                normalized[safe_key] = _normalise_rule(value)
+        config = self.get_config(include_secret=True)
+        config.setdefault("preset_rules", {})[target] = normalized
+        config["active_preset_id"] = target
+        self._active_preset_id = target
+        self._write_config(config)
+        return normalized
+
+    def _runtime_config(self) -> dict:
+        config = self.get_config(include_secret=True)
+        preset_id = self._active_preset_id or config.get("active_preset_id", "")
+        if preset_id:
+            preset_map = config.get("preset_rules", {}).get(preset_id)
+            if preset_map is not None:
+                config["rules"] = preset_map
+        return config
+
+    def _write_config(self, config: dict):
         path = self._config_path()
         temp = path.with_suffix(".json.tmp")
-        temp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
+        temp.write_text(json.dumps(normalise_config(config), ensure_ascii=False, indent=2), encoding="utf-8")
         os.replace(temp, path)
-        return self.get_config()
 
     @staticmethod
     def _http_json(url: str, payload: dict, headers: dict | None = None, timeout: float = 8.0) -> dict:
         body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-        request_headers = {"Content-Type": "application/json", "Accept": "application/json"}
+        # Cloudflare applies Browser Integrity Check to workers.dev hostnames.
+        # The default Python-urllib User-Agent is blocked with Error 1010, so
+        # identify this client explicitly instead of sending the library default.
+        request_headers = {
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "VoxelLive-PublicOverlay/4.0.1",
+        }
         request_headers.update(headers or {})
         request = urllib.request.Request(url, data=body, headers=request_headers, method="POST")
         try:
@@ -180,6 +336,61 @@ class GiftOverlayManager:
         if not isinstance(result, dict) or not result.get("ok"):
             raise RuntimeError(_clean((result or {}).get("message", "Respons Public Overlay tidak valid."), 180))
         return result
+
+    @staticmethod
+    def _http_get_json(url: str, timeout: float = 10.0, max_response_bytes: int = 4 * 1024 * 1024) -> dict:
+        request = urllib.request.Request(url, headers={
+            "Accept": "application/json",
+            "User-Agent": "VoxelLive-PresetShare/4.0.1",
+        }, method="GET")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                raw = response.read(max_response_bytes + 1)
+            if len(raw) > max_response_bytes:
+                raise RuntimeError("Paket Gift Icon dari preset melebihi batas ukuran 4 MB.")
+            result = json.loads(raw.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            detail = exc.read(2048).decode("utf-8", "replace")
+            raise RuntimeError(f"Preset Gift Icon tidak dapat diambil ({exc.code}): {detail[:180]}") from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise RuntimeError(f"Tidak dapat mengambil Gift Icon preset: {type(exc).__name__}") from exc
+        if not isinstance(result, dict) or not result.get("ok"):
+            raise RuntimeError(_clean((result or {}).get("message", "Respons preset Gift Icon tidak valid."), 180))
+        return result
+
+    def share_preset_attachment(self, share_id: Any, preset_id: Any = None) -> dict:
+        share_id = self._preset_id(share_id)
+        if not share_id:
+            raise ValueError("Share ID tidak valid.")
+        config = self.get_config(include_secret=True)
+        if not (config.get("public_id") and config.get("write_token") and config.get("public_url")):
+            self.ensure_public_url()
+            config = self.get_config(include_secret=True)
+        target = self._preset_id(preset_id or self._active_preset_id or config.get("active_preset_id", ""))
+        rules = self.get_rules(target)
+        payload = json.dumps({"version": 1, "rules": rules}, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        if len(payload) > 4 * 1024 * 1024:
+            raise ValueError("Gift Icon preset melebihi 4 MB. Kurangi jumlah gambar atau ukuran ikonnya.")
+        result = self._http_json(
+            f"{config['worker_url']}/api/preset-share/{config['public_id']}/{share_id}",
+            {"version": 1, "rules": rules},
+            headers={"Authorization": "Bearer " + config["write_token"]},
+        )
+        return {"ok": True, "public_id": config["public_id"], "share_id": share_id,
+                "rule_count": len(rules), "message": result.get("message", "Gift Icon tersimpan bersama kode preset.")}
+
+    def import_preset_attachment(self, public_id: Any, share_id: Any, preset_id: Any) -> dict:
+        public_id = self._preset_id(public_id)
+        share_id = self._preset_id(share_id)
+        target = self._preset_id(preset_id)
+        if not public_id or not share_id or not target:
+            raise ValueError("Informasi kode preset Gift Icon tidak lengkap.")
+        config = self.get_config(include_secret=True)
+        result = self._http_get_json(
+            f"{config['worker_url']}/api/preset-share/{public_id}/{share_id}"
+        )
+        rules = self.replace_preset_rules(target, result.get("rules", {}))
+        return {"ok": True, "rule_count": len(rules), "message": "Gift Icon dan gambarnya berhasil dipulihkan dari preset."}
 
     def register_public_url(self) -> dict:
         config = self.get_config(include_secret=True)
@@ -203,6 +414,47 @@ class GiftOverlayManager:
             temp.write_text(json.dumps(config, ensure_ascii=False, indent=2), encoding="utf-8")
             os.replace(temp, path)
         return {"ok": True, "public_url": public_url}
+
+    def ensure_public_url(self) -> dict:
+        """Create the account's public OBS URL once and reuse it on later logins.
+
+        The Worker origin is bundled by the VoxelLive publisher, so end users do
+        not need to enter infrastructure URLs or open a second settings page.
+        The generated write token remains local and is never returned to the UI.
+        """
+        config = self.get_config(include_secret=True)
+        if not config.get("worker_url"):
+            config["worker_url"] = DEFAULT_WORKER_URL
+        already_registered = bool(config.get("public_id") and config.get("write_token") and config.get("public_url"))
+        if not already_registered:
+            self.register_public_url()
+            config = self.get_config(include_secret=True)
+        # Global delivery is enabled; individual Gift Icon rules still control
+        # which gifts are displayed.
+        config["enabled"] = True
+        self._write_config(config)
+        return {
+            "ok": True,
+            "public_url": config["public_url"],
+            "already_registered": already_registered,
+            "enabled": bool(config["enabled"]),
+        }
+
+    def _local_request_authorized(self, handler) -> bool:
+        auth = str(handler.headers.get("Authorization", ""))
+        if not auth.lower().startswith("bearer "):
+            return False
+        token = auth[7:].strip()
+        validator = getattr(self.server, "validate_local_token", None)
+        if not callable(validator):
+            return bool(getattr(self.server, "ACTIVE_USER_ID", None))
+        try:
+            result = validator(token)
+        except Exception:
+            return False
+        if isinstance(result, tuple):
+            return bool(result[0])
+        return bool(result)
 
     def _gift_identity(self, event: Any) -> tuple[str, str, Any]:
         gift = _read(event, "gift", "gift_info", default={})
@@ -255,7 +507,7 @@ class GiftOverlayManager:
         return None
 
     async def handle_gift(self, event: Any):
-        config = self.get_config(include_secret=True)
+        config = self._runtime_config()
         if not config["enabled"]:
             return
         gift_id, gift_name, gift = self._gift_identity(event)
@@ -275,11 +527,12 @@ class GiftOverlayManager:
             "gift_id": gift_id,
             "gift_name": gift_name,
             "amount": self._amount(event),
-            "icon_url": rule.get("icon_url") or self._image_url(gift, event),
+            "icon_url": rule.get("icon_data") or rule.get("icon_url") or self._image_url(gift, event),
             "custom_text": rule.get("custom_text", ""),
             "show_gift_information": bool(rule.get("show_gift_information", True)),
             "sender": _clean(sender_value, 80),
-            "duration_ms": 4500,
+            "duration_ms": rule.get("duration_ms", 4500),
+            "animation": rule.get("animation", "glow_rotate_pulse"),
         }
         await asyncio.to_thread(self._push_event, payload)
 
@@ -288,11 +541,56 @@ class GiftOverlayManager:
         if not config["public_id"] or not config["write_token"]:
             self.register_public_url()
             config = self.get_config(include_secret=True)
-        self._http_json(
+        return self._http_json(
             f"{config['worker_url']}/api/push/{config['public_id']}",
             payload,
             headers={"Authorization": "Bearer " + config["write_token"]},
         )
+
+    def send_test_gift(self, raw: Any) -> dict:
+        """Publish a simulation event using the selected gift's saved overlay rule."""
+        value = raw if isinstance(raw, dict) else {}
+        config = self._runtime_config()
+        gift_id = _clean(value.get("gift_id", ""), 40)
+        gift_name = _clean(value.get("gift_name", ""), 80)
+        rule = self._rule_for(config, gift_id, gift_name)
+        if not rule or not rule.get("enabled"):
+            raise ValueError(
+                "Gift Icon untuk gift ini belum aktif. Buka Gift Rules → Edit Gift, lalu aktifkan Enable Gift Icon."
+            )
+        try:
+            amount = max(1, min(1_000_000, int(value.get("amount", 1))))
+        except (TypeError, ValueError, OverflowError):
+            amount = 1
+        sender = _clean(value.get("sender", ""), 80)
+        if not sender:
+            sender = "Vxelzz" if rule.get("sender_field") == "display_name" else "vxelkyyy"
+        supplied_icon = value.get("icon_url", "")
+        if isinstance(supplied_icon, str) and supplied_icon.startswith("data:image/"):
+            supplied_icon = _safe_icon_data(supplied_icon)
+        else:
+            supplied_icon = _clean(supplied_icon, 600)
+            if supplied_icon and not supplied_icon.startswith("https://"):
+                supplied_icon = ""
+        event = {
+            "kind": "gift",
+            "gift_id": gift_id,
+            "gift_name": gift_name or rule.get("gift_name", "Gift"),
+            "amount": amount,
+            "icon_url": rule.get("icon_data") or rule.get("icon_url") or supplied_icon,
+            "custom_text": rule.get("custom_text", ""),
+            "show_gift_information": bool(rule.get("show_gift_information", True)),
+            "sender": sender,
+            "duration_ms": rule.get("duration_ms", 4500),
+            "animation": rule.get("animation", "glow_rotate_pulse"),
+        }
+        result = self._push_event(event)
+        return {
+            "ok": True,
+            "message": "Simulasi Gift Icon berhasil dikirim ke Public Overlay.",
+            "viewers_notified": int(result.get("viewers_notified", 0) or 0),
+            "public_url": self.get_config().get("public_url", ""),
+        }
 
     def _patch_tiktok_client(self):
         try:
@@ -364,12 +662,30 @@ class GiftOverlayManager:
         handler.end_headers()
         handler.wfile.write(html)
 
-    def _handle_get(self, handler, path: str):
+    def _handle_get(self, handler, path: str, query: str = ""):
         if path == "/gift-overlay-settings":
-            self._page(handler)
+            # Keep the legacy path harmless, but send users back to the single
+            # VoxelLive dashboard instead of opening a second settings website.
+            handler.send_response(302)
+            handler.send_header("Location", "/")
+            handler.send_header("Cache-Control", "no-store")
+            handler.end_headers()
+            return
+        if path == "/api/gift-overlay/auto-provision":
+            if not self._local_request_authorized(handler):
+                self._json(handler, 401, {"ok": False, "message": "Login VoxelLive diperlukan."})
+                return
+            try:
+                self._json(handler, 200, self.ensure_public_url())
+            except Exception as exc:
+                self._json(handler, 502, {"ok": False, "message": _clean(str(exc), 220) or "Gagal membuat Public Overlay URL."})
             return
         if path == "/api/gift-overlay/config":
             self._json(handler, 200, {"ok": True, "config": self.get_config()})
+            return
+        if path == "/api/gift-overlay/rules":
+            preset_id = parse_qs(query).get("preset_id", [""])[0]
+            self._json(handler, 200, {"ok": True, "rules": self.get_rules(preset_id)})
             return
         self._json(handler, 404, {"ok": False, "message": "Endpoint tidak ditemukan."})
 
@@ -389,7 +705,7 @@ class GiftOverlayManager:
             return
         try:
             length = int(handler.headers.get("Content-Length", "0"))
-            if length < 0 or length > 64000:
+            if length < 0 or length > 140000:
                 raise ValueError("Ukuran request tidak valid.")
             raw = handler.rfile.read(length) if length else b"{}"
             payload = json.loads(raw.decode("utf-8"))
@@ -398,17 +714,34 @@ class GiftOverlayManager:
             if path == "/api/gift-overlay/config":
                 result = self.save_config(payload.get("config", payload))
                 self._json(handler, 200, {"ok": True, "config": result})
+            elif path == "/api/gift-overlay/active-preset":
+                result = self.set_active_preset(payload.get("preset_id", ""))
+                self._json(handler, 200, result)
+            elif path == "/api/gift-overlay/rules":
+                preset_id = payload.get("preset_id", "")
+                action = str(payload.get("action", "save")).lower()
+                if action == "delete":
+                    result = self.remove_rule(payload, preset_id)
+                    self._json(handler, 200, {"ok": True, "rules": result})
+                elif action == "save":
+                    self.save_rule(payload, preset_id)
+                    self._json(handler, 200, {"ok": True, "rules": self.get_rules(preset_id)})
+                else:
+                    raise ValueError("Aksi Gift Icon tidak dikenal.")
+            elif path == "/api/gift-overlay/preset-share":
+                result = self.share_preset_attachment(payload.get("share_id", ""), payload.get("preset_id", ""))
+                self._json(handler, 200, result)
+            elif path == "/api/gift-overlay/preset-import":
+                result = self.import_preset_attachment(
+                    payload.get("public_id", ""), payload.get("share_id", ""), payload.get("preset_id", "")
+                )
+                self._json(handler, 200, result)
             elif path == "/api/gift-overlay/register":
                 result = self.register_public_url()
                 self._json(handler, 200, result)
             elif path == "/api/gift-overlay/test":
-                sample = {
-                    "kind": "gift", "gift_name": "Rose", "amount": 79,
-                    "icon_url": "", "custom_text": "PUNCH II!",
-                    "show_gift_information": True, "sender": "Vxelzz", "duration_ms": 4500,
-                }
-                threading.Thread(target=self._push_event, args=(sample,), daemon=True).start()
-                self._json(handler, 200, {"ok": True, "message": "Test Gift dikirim ke Public Overlay."})
+                result = self.send_test_gift(payload)
+                self._json(handler, 200, result)
             else:
                 self._json(handler, 404, {"ok": False, "message": "Endpoint tidak ditemukan."})
         except (ValueError, json.JSONDecodeError) as exc:
@@ -425,15 +758,16 @@ class GiftOverlayManager:
         manager = self
 
         def do_get(handler):
-            path = urlparse(handler.path).path
-            if path in ("/gift-overlay-settings", "/api/gift-overlay/config"):
-                manager._handle_get(handler, path)
+            parsed = urlparse(handler.path)
+            path = parsed.path
+            if path in ("/gift-overlay-settings", "/api/gift-overlay/auto-provision", "/api/gift-overlay/config", "/api/gift-overlay/rules"):
+                manager._handle_get(handler, path, parsed.query)
                 return
             return old_get(handler)
 
         def do_post(handler):
             path = urlparse(handler.path).path
-            if path in ("/api/gift-overlay/config", "/api/gift-overlay/register", "/api/gift-overlay/test"):
+            if path in ("/api/gift-overlay/config", "/api/gift-overlay/rules", "/api/gift-overlay/register", "/api/gift-overlay/test", "/api/gift-overlay/active-preset", "/api/gift-overlay/preset-share", "/api/gift-overlay/preset-import"):
                 manager._handle_post(handler, path)
                 return
             return old_post(handler)
@@ -460,7 +794,7 @@ SETTINGS_HTML = r'''<!doctype html>
 :root{color-scheme:dark;--bg:#090b14;--panel:#121727;--line:#29334b;--text:#f4f6ff;--muted:#9ba8c3;--accent:#8b5cf6;--green:#23c98b}*{box-sizing:border-box}body{margin:0;background:radial-gradient(circle at 15% 0,#1b1740 0,transparent 35%),var(--bg);color:var(--text);font:14px Inter,Segoe UI,Arial,sans-serif}.wrap{max-width:920px;margin:32px auto;padding:0 18px}.head{display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap}.brand{font-size:22px;font-weight:800}.sub{color:var(--muted);margin-top:6px}.panel{background:rgba(18,23,39,.96);border:1px solid var(--line);border-radius:16px;padding:20px;margin-top:18px;box-shadow:0 18px 60px #0005}.panel h2{font-size:16px;margin:0 0 14px}.grid{display:grid;grid-template-columns:1fr 1fr;gap:12px}.field{display:flex;flex-direction:column;gap:7px}.field.full{grid-column:1/-1}label{font-size:12px;color:var(--muted)}input,select{width:100%;background:#0c1120;border:1px solid #303b55;border-radius:9px;color:#fff;padding:11px 12px;outline:none}input:focus,select:focus{border-color:var(--accent)}.row{display:flex;gap:10px;align-items:center;flex-wrap:wrap}.check{display:flex;align-items:center;gap:9px;color:var(--text);margin-top:12px}.check input{width:auto}.btn{border:0;border-radius:9px;background:var(--accent);color:white;padding:11px 15px;font-weight:700;cursor:pointer}.btn.secondary{background:#26314b}.btn.green{background:#157b5b}.url{word-break:break-all;background:#0b1020;border:1px dashed #4c5b7a;padding:12px;border-radius:9px;color:#c9d5ff;margin-top:12px}.rule{border:1px solid var(--line);border-radius:12px;padding:14px;margin-top:12px}.rulehead{display:flex;align-items:center;justify-content:space-between;gap:8px}.rulehead strong{font-size:14px}.muted{color:var(--muted)}.danger{background:#6f2940}.status{min-height:20px;color:#a9b8d8;margin-top:12px}.hidden{display:none}@media(max-width:640px){.grid{grid-template-columns:1fr}.field.full{grid-column:auto}.wrap{margin:18px auto}.panel{padding:15px}}
 </style></head><body><div class="wrap"><div class="head"><div><div class="brand">VoxelLive <span style="color:#b49aff">Gift Icon</span></div><div class="sub">Atur Gift Animation dan Public OBS Overlay.</div></div><button class="btn secondary" onclick="location.href='/'">Back to Dashboard</button></div>
 <section class="panel"><h2>Public Overlay Connection</h2><div class="grid"><div class="field full"><label>Cloudflare Worker URL (HTTPS)</label><input id="workerUrl" placeholder="https://voxellive-overlay.username.workers.dev"></div></div><label class="check"><input id="enabled" type="checkbox"> Enable Gift Icon Overlay</label><div class="row" style="margin-top:14px"><button class="btn" id="save">Save Settings</button><button class="btn green" id="register">Create / Get Public URL</button><button class="btn secondary" id="test">Send Test Gift</button></div><div class="url" id="publicUrl">Public Overlay URL belum dibuat.</div><div class="status" id="status"></div></section>
-<section class="panel"><h2>Add Gift Icon Rule</h2><div class="grid"><div class="field"><label>Gift Name</label><input id="giftName" placeholder="Rose"></div><div class="field"><label>Gift ID (optional)</label><input id="giftId" placeholder="TikTok gift ID"></div><div class="field full"><label>Custom Text below icon</label><input id="customText" placeholder="PUNCH II!"></div><div class="field full"><label>Custom Icon URL (optional, HTTPS)</label><input id="iconUrl" placeholder="Leave empty to use TikTok Gift icon"></div><div class="field"><label>Sender Name</label><select id="senderField"><option value="handle">Username / {PlayerName}</option><option value="display_name">Display Name / {Username}</option></select></div></div><label class="check"><input id="ruleEnabled" type="checkbox" checked> Enable this Gift Icon</label><label class="check"><input id="showInfo" type="checkbox" checked> Show Gift Information (amount ×79 + By sender together)</label><div class="row" style="margin-top:14px"><button class="btn" id="addRule">Add Gift Rule</button></div><div id="rules"></div></section>
+<section class="panel"><h2>Per-Gift Display Settings</h2><p class="muted">Pengaturan Gift Icon untuk setiap gift sekarang tersedia langsung di Dashboard → Gift Rules → Add gift / Edit. Worker URL dan Public Overlay URL tetap diatur pada halaman ini.</p></section>
 </div><script>
 let cfg={enabled:false,worker_url:'',rules:{}};const $=id=>document.getElementById(id);const status=(s)=>$('status').textContent=s;const esc=s=>String(s||'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function api(path,body){const opts=body===undefined?{}:{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)};const r=await fetch(path,opts);const j=await r.json();if(!r.ok||!j.ok)throw Error(j.message||('HTTP '+r.status));return j}

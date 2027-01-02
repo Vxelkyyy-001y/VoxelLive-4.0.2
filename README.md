@@ -1,4 +1,4 @@
-# VoxelLive 4.0.1 — Android + Windows Desktop
+# VoxelLive 4.0.2 — Android + Windows Desktop
 
 Satu repository menghasilkan dua aplikasi terpisah: **VoxelLive Android (APK)** dan **VoxelLive Windows Desktop (EXE)**. Windows Bridge lama sudah dikeluarkan. Fitur lain dari source 3.3.1 dipertahankan sejauh tetap relevan, termasuk Gift Catalog, Gift Rules, Follow Mapping, Preset Manager, LIVE Auto Connect, Real Chat, notifikasi Finity, dan Minecraft WebSocket.
 
@@ -11,6 +11,16 @@ Satu repository menghasilkan dua aplikasi terpisah: **VoxelLive Android (APK)** 
 - `app/src/main/assets/voxel_payload/app.imy` memuat backend legacy dan aset dashboard yang dipertahankan.
 
 **Catatan UI Windows:** EXE membuka jendela aplikasi VoxelLive sendiri menggunakan pywebview + Microsoft Edge WebView2. Browser eksternal tidak dibuka. Microsoft Edge WebView2 Runtime perlu tersedia di Windows.
+
+## Dashboard Android 4.0.2
+
+Dashboard Android memakai dua tab saja: **Home** dan **Gift**.
+
+- **Home:** status aplikasi, koneksi LIVE/Minecraft, dan Public Gift Overlay URL untuk OBS.
+- **Gift:** Gift Catalog, Gift Rules, Follow, Like, Share, serta pengaturan Gift Icon pada modal Add/Edit Gift.
+- Public Gift Overlay memakai Worker khusus overlay, terpisah dari Cloud Bridge. URL publik dibuat dari dashboard dan dapat disalin ke OBS Browser Source.
+
+Koneksi Minecraft Android tetap lokal di perangkat yang sama. Tidak ada auto-provision Cloud Bridge atau relay Cloudflare untuk koneksi Minecraft.
 
 ## Koneksi Minecraft
 
@@ -32,7 +42,7 @@ VoxelLive berjalan di laptop Windows dan menjalankan WebSocket Server pada alama
 
 IP tersebut hanya contoh; gunakan alamat yang ditampilkan aplikasi. Windows Firewall harus mengizinkan VoxelLive pada jaringan Private. Jangan membuka atau meneruskan port `6464` ke internet publik.
 
-## Event Rules 4.0.1
+## Event Rules 4.0.2
 
 Follow, Like, dan Share memiliki satu tombol **Save Event Settings** bersama. Pengaturan ketiganya disimpan dari satu tindakan; tombol Test Follow serta tombol Clear Follow/Share History tetap terpisah karena merupakan tindakan uji/hapus riwayat.
 
