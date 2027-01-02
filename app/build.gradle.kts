@@ -9,16 +9,16 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        // A new application ID lets the new build be installed beside the old APK.
-        // This avoids overwriting or deleting the previous installation's private data.
-        applicationId = "com.voxellive.independent"
-        minSdk = 24
+        // Dedicated Android 10-14 build: separate package and private app-data sandbox.
+        // This APK installs beside the current VoxelLive app and never updates it.
+        applicationId = "com.voxellive.independent.android1014"
+        minSdk = 29
         targetSdk = 34
-        versionCode = 403
-        versionName = "4.0.2"
+        versionCode = 41014
+        versionName = "4.0.2-Android10-14"
 
         ndk {
-            // The uploaded reference APK contains the Python 3.14 arm64 runtime only.
+            // The bundled CPython 3.14 native payload is arm64-v8a only.
             abiFilters += listOf("arm64-v8a")
         }
     }
@@ -44,9 +44,8 @@ android {
 
 chaquopy {
     defaultConfig {
-        // The bundled server.pyc and native package payload were built for CPython 3.14.
+        // Keep the same bundled backend/Python ABI as the current VoxelLive release.
         version = "3.14"
-        // setup-python installs python3.14 on the GitHub Actions PATH.
         buildPython("python3.14")
     }
 }
