@@ -536,6 +536,59 @@ class GiftOverlayManager:
         }
         await asyncio.to_thread(self._push_event, payload)
 
+    def should_delay_gift_command(self, args: Any, kwargs: Any) -> bool:
+        """Check whether this event has an enabled public Gift Icon rule."""
+        try:
+            config = self._runtime_config()
+            if not config.get("enabled"):
+                return False
+            seen: set[int] = set()
+
+            def find_event(value: Any, depth: int = 0):
+                if value is None or depth > 5:
+                    return None
+                marker = id(value)
+                if marker in seen:
+                    return None
+                seen.add(marker)
+
+                gift_value = _read(value, "gift", "gift_info", default=None)
+                gift_id_value = _read(value, "gift_id", "giftId", default=None)
+                gift_name_value = _read(value, "gift_name", "giftName", default=None)
+                if gift_value is not None or gift_id_value is not None or gift_name_value is not None:
+                    return value
+
+                if isinstance(value, dict):
+                    children = list(value.values())
+                elif isinstance(value, (list, tuple, set)):
+                    children = list(value)
+                else:
+                    children = []
+                    for key in ("event", "payload", "data", "msg", "common"):
+                        child = _read(value, key, default=None)
+                        if child is not None:
+                            children.append(child)
+
+                for child in children:
+                    found = find_event(child, depth + 1)
+                    if found is not None:
+                        return found
+                return None
+
+            event = find_event(kwargs) or find_event(args)
+            if event is None:
+                return False
+            gift_id, gift_name, _gift = self._gift_identity(event)
+            rule = self._rule_for(config, gift_id, gift_name)
+            return bool(rule and rule.get("enabled"))
+        except Exception as exc:
+            print(
+                "VoxelLive Gift Overlay: failed to inspect Gift rule (%s)"
+                % type(exc).__name__,
+                flush=True,
+            )
+            return False
+
     def _push_event(self, payload: dict):
         config = self.get_config(include_secret=True)
         if not config["public_id"] or not config["write_token"]:

@@ -284,6 +284,27 @@ class GiftOverlayConfigTests(unittest.TestCase):
         self.assertEqual(manager._amount(event), 79)
         self.assertEqual((handle, display), ("vxelkyyy", "Vxelzz"))
 
+    def test_command_sequence_is_enabled_only_for_matching_active_gift_icon(self):
+        config = gift_overlay.normalise_config({
+            "enabled": True,
+            "rules": {"7": {
+                "gift_id": "7", "gift_name": "Rose", "enabled": True,
+            }},
+        })
+        manager = gift_overlay.GiftOverlayManager()
+        manager._runtime_config = lambda: config
+        event = SimpleNamespace(
+            gift=SimpleNamespace(id=7, name="Rose", streakable=False),
+            repeat_count=1,
+        )
+
+        self.assertTrue(manager.should_delay_gift_command((event,), {}))
+        config["rules"]["7"]["enabled"] = False
+        self.assertFalse(manager.should_delay_gift_command((event,), {}))
+        config["rules"]["7"]["enabled"] = True
+        config["enabled"] = False
+        self.assertFalse(manager.should_delay_gift_command((event,), {}))
+
 
 if __name__ == "__main__":
     unittest.main()

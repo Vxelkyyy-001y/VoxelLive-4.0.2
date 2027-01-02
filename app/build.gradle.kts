@@ -14,7 +14,7 @@ android {
         applicationId = "com.voxellive.independent"
         minSdk = 24
         targetSdk = 34
-        versionCode = 402
+        versionCode = 403
         versionName = "4.0.2"
 
         ndk {

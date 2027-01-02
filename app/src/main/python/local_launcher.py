@@ -1469,6 +1469,61 @@ def _patch_real_chat(server):
     """Install the opt-in TikTok CommentEvent -> Minecraft bridge."""
     _REAL_CHAT.bind(server)
 
+def _patch_gift_command_after_icon(server):
+    """Publish the Gift Icon first, then execute its Minecraft command one second later."""
+    original = getattr(server, "process_tiktok_gift", None)
+    if not callable(original) or getattr(original, "_voxellive_gift_icon_sequence_patched", False):
+        return False
+
+    def needs_delay(args, kwargs):
+        try:
+            return gift_overlay.GIFT_OVERLAY.should_delay_gift_command(args, kwargs)
+        except Exception:
+            return False
+
+    if inspect.iscoroutinefunction(original):
+        @wraps(original)
+        async def process_gift_after_icon(*args, **kwargs):
+            if not needs_delay(args, kwargs):
+                return await original(*args, **kwargs)
+
+            async def run_after_icon():
+                await asyncio.sleep(1.0)
+                try:
+                    await original(*args, **kwargs)
+                except Exception as exc:
+                    print(
+                        "VoxelLive Gift command after icon failed: %s" % type(exc).__name__,
+                        flush=True,
+                    )
+
+            # Return immediately so TikTokLive can dispatch the Gift Icon listener.
+            asyncio.create_task(run_after_icon(), name="VoxelLive-Gift-Command-After-Icon")
+            return None
+    else:
+        @wraps(original)
+        def process_gift_after_icon(*args, **kwargs):
+            result = original(*args, **kwargs)
+            if not needs_delay(args, kwargs) or not inspect.isawaitable(result):
+                return result
+
+            async def run_after_icon():
+                await asyncio.sleep(1.0)
+                try:
+                    await result
+                except Exception as exc:
+                    print(
+                        "VoxelLive Gift command after icon failed: %s" % type(exc).__name__,
+                        flush=True,
+                    )
+
+            return asyncio.create_task(run_after_icon(), name="VoxelLive-Gift-Command-After-Icon")
+
+    process_gift_after_icon._voxellive_gift_icon_sequence_patched = True
+    server.process_tiktok_gift = process_gift_after_icon
+    return True
+
+
 def start(runtime_dir: str, dependencies_dir: str, data_dir: str) -> str:
     runtime_path = str(Path(runtime_dir).resolve())
     dependency_path = str(Path(dependencies_dir).resolve())
@@ -1545,6 +1600,12 @@ def start(runtime_dir: str, dependencies_dir: str, data_dir: str) -> str:
     event_system.EVENT_SYSTEM.bind(server, data_path)
     # Additive Gift Icon + public OBS overlay listener and local settings route.
     gift_overlay.GIFT_OVERLAY.bind(server, data_path)
+    icon_sequence_ready = _patch_gift_command_after_icon(server)
+    print(
+        "VoxelLive Gift Icon command sequence: %s"
+        % ("icon first, command after 1 second" if icon_sequence_ready else "hook unavailable"),
+        flush=True,
+    )
 
     start_fn = server.start_background
     signature = inspect.signature(start_fn)
